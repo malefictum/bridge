@@ -11697,7 +11697,7 @@ var Cloud = (function () {
           if (u) {
             ls(ON, '1');
             claim().catch(function (e) { C.err = msg(e); emit(); });
-          } else { unwatch(); C.owner = false; }
+          } else { unwatch(); C.owner = false; pulled = false; sent = ''; }
           emit();
         });
       });
@@ -11721,8 +11721,27 @@ var Cloud = (function () {
   // отпечаток того, что уезжает в облако: поменялся — пора отправить
   function print() { try { return ['bridge-stats', 'bridge-ach', 'bridge-faces', 'bridge-name', 'bridge-uid', 'bridgeCfg'].map(function (k) { return ls(k) || ''; }).join('\u0001'); } catch (e) { return sent; } }
   var sent = '';
+
+  /* ЗАМОК НА ОТПРАВКУ (26.11.2026, перенесено из клабора, где чинили 16.11).
+
+     Ник: «если я залогинюсь с нового браузера, мой профиль не
+     подтянется, А ПЕРЕЗАПИШЕТСЯ И СОТРЁТСЯ». Дело в очерёдности:
+     `claim()` сперва занимает место, и только потом `pull()` читает
+     облачный профиль, а `C.owner` поднимается между этими шагами —
+     и отправка раз в пять секунд выгружала в облако пустой профиль
+     нового браузера ещё до того, как облачный прочитали. Окно тем шире,
+     чем дольше `waitPrev` ждёт прежнее устройство (до четырёх секунд,
+     если тот компьютер просто закрыли).
+
+     Пока облачный профиль не прочитан — не отправляем ничего. Замок
+     снимает только `pull()`, и только когда облако ответило: профиль
+     разобран или там честно пусто. Профиль есть, но не разобрался —
+     молчим до конца сеанса: не отправить своё не страшно, затереть
+     чужое — страшно. Разбор и проверка — klabor/t_vhod.js, здесь t_vhod.js. */
+  var pulled = false;
+
   function push() {
-    if (!C.user || !C.owner || C.kicked || C.busy) return Promise.resolve();
+    if (!C.user || !C.owner || C.kicked || C.busy || !pulled) return Promise.resolve();
     var fp = print(), text; C.busy = true;
     try { text = Boot.profileText(); } catch (e) { C.busy = false; return Promise.resolve(); }
     return pRef().set({ text: text, t: Date.now(), from: from() })
@@ -11735,8 +11754,16 @@ var Cloud = (function () {
     return pRef().get().then(function (snap) {
       var d = snap.data();
       if (d && d.text) {
-        try { Boot.profileLoad(d.text, true); } catch (e) { C.err = 'облачный профиль не читается: ' + (e.message || e); }
-      }
+        try { Boot.profileLoad(d.text, true); pulled = true; }
+        catch (e) {
+          /* Облачный профиль есть, но не разобрался. Своим его НЕ
+             накрываем: пока он в облаке, его можно спасти руками
+             («Профиль строкой»). Замок остаётся закрытым. */
+          C.err = 'облачный профиль не читается: ' + (e.message || e);
+          emit();
+          return;
+        }
+      } else pulled = true;            // в облаке пусто — спросили и ответ получили
       return push();
     });
   }
@@ -11815,7 +11842,7 @@ var Cloud = (function () {
       return p.then(function () {
         if (C.owner) return sRef().update({ released: true }).catch(function () { });
       }).then(function () {
-        unwatch(); C.owner = false; C.kicked = false; unlock(); ls(ON, null); sent = '';
+        unwatch(); C.owner = false; C.kicked = false; unlock(); ls(ON, null); sent = ''; pulled = false;
         return auth.signOut();
       });
     });
@@ -11864,7 +11891,7 @@ var Boot = (function () {
   var SYS_LIST = [['std', '«Сириус»'], ['prec', '«Прецизион»'], ['mix', 'Вперемешку']];
   function oppSysNow() { return CFG.oppSys === 'mix' ? (Math.random() < 0.5 ? 'std' : 'prec') : (CFG.oppSys === 'prec' ? 'prec' : 'std'); }
   var game = null, brains = [];
-  var BUILD = '31.10 21:29';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '26.11 16:39';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
