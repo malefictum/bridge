@@ -9877,12 +9877,30 @@ var UI = (function () {
     if (b) { b.style.borderColor = '#e06a5a'; b.style.color = '#ffb3a7'; b.textContent = 'Связь!'; }
     if (typeof Net === 'undefined' || !Net.reconnectLoop) { toast('Связь со столом потеряна'); return; }
     var say = function (t) { var e2 = document.getElementById('lostT'); if (e2) e2.textContent = t; };
+    /* Окно говорит правду (01.12.2026, см. Boot.rtGone). Пока неясно,
+       чей обрыв, — предупреждаем, как раньше. Как только брокер трижды
+       подряд ответил «такого стола нет», ждать больше нечего: заявка
+       помечается, уход — без поражения, и окно так и говорит. */
+    var told = false, btn = null, code = Net.S.code;
+    var tell = function () {
+      if (told || !(Net.hostGone && Net.hostGone())) return;
+      told = true;
+      try { if (window.Boot && Boot.rtHostGone) Boot.rtHostGone(code, true); } catch (e) { }
+      say('Хозяин закрыл стол — ждать больше нечего.');
+      var s = document.getElementById('lostS');
+      if (s) s.textContent = 'Выйти можно без потерь: поражение не засчитается. Если хозяин поднимет стол снова, вернуться можно из меню.';
+      var x = document.querySelector('#modal.on [data-lost]') || btn;   // окно могли перерисовать
+      if (x) x.textContent = 'Выйти без потерь';
+    };
     modal('<h3>Связь прервалась</h3>' +
       '<p id="lostT">Возвращаем вас за стол — место держат за вами. Попытка 1…</p>' +
+      '<div class="sub" id="lostS">Уйти сейчас — значит бросить партию: она засчитается поражением.</div>' +
       '<div class="row"><button class="btn wide" data-lost="1">Выйти в меню</button></div>',
       function (m) {
-        var x = m.querySelector('[data-lost]');
+        var x = btn = m.querySelector('[data-lost]');
         if (x) x.onclick = function () {
+          /* Ушёл сам, не дождавшись возврата, — «бросил», если стол жив.
+             Заявку решаем ДО `leave()`: он гасит состояние сети. */
           try { if (window.Boot && Boot.rtQuit) Boot.rtQuit(); } catch (e) { }
           try { Net.leave(); } catch (e) { }
           closeModal();
@@ -9890,13 +9908,16 @@ var UI = (function () {
         };
       }, { light: true });
     Net.reconnectLoop(function (n) {
-      say('Возвращаем вас за стол — место держат за вами. Попытка ' + n + '…');
+      tell();
+      if (!told) say('Возвращаем вас за стол — место держат за вами. Попытка ' + n + '…');
     }).then(function () {
+      try { if (window.Boot && Boot.rtHostGone) Boot.rtHostGone(code, false); } catch (e) { }
       closeModal();
       if (b) { b.style.borderColor = ''; b.style.color = ''; b.textContent = 'Сеть'; }
       toast('Вы снова за столом');
     }, function () {
-      say('Стол не отзывается. Когда хозяин снова его поднимет, вернитесь через «Вернуться за стол» в меню.');
+      tell();
+      if (!told) say('Стол не отзывается. Когда хозяин снова его поднимет, вернитесь через «Вернуться за стол» в меню.');
     });
   }
   function isBusy() { return pumping; }
@@ -11891,7 +11912,7 @@ var Boot = (function () {
   var SYS_LIST = [['std', '«Сириус»'], ['prec', '«Прецизион»'], ['mix', 'Вперемешку']];
   function oppSysNow() { return CFG.oppSys === 'mix' ? (Math.random() < 0.5 ? 'std' : 'prec') : (CFG.oppSys === 'prec' ? 'prec' : 'std'); }
   var game = null, brains = [];
-  var BUILD = '26.11 16:39';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '01.12 17:30';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
@@ -12796,8 +12817,9 @@ var Boot = (function () {
     var mid = rtMid(g);
     if (!mid || mid === rtDone) return;
     var p = rtPend();
-    if (p && String(p.id) === mid) return;               // та же партия — заявка на месте
-    if (p) rtForfeit(p, true);
+    if (p && String(p.id) === mid) { if (p.gone) { delete p.gone; rtPendSave(p); } return; }               // та же партия — заявка на месте
+    if (p && rtGone(p)) rtPendSave(null);          // стол умер у хозяина — бросать было нечего
+    else if (p) rtForfeit(p, true);
     rtPendSave(Rating.pending(RCFG, { id: mid, mode: 'score', seats: rtSeats(g, null) }, String(UI.me())));
   }
 
@@ -12818,18 +12840,50 @@ var Boot = (function () {
   function rtQuit() {
     var p = rtPend();
     if (!p) return false;
+    /* стол умер у хозяина — гость не бросал партию. Первым делом и без
+       оглядки на Net.S.on: см. rtGone ниже. */
+    if (rtGone(p)) { rtPendSave(null); rtDone = String(p.id); return false; }
     /* одиночную можно продолжить — сохранение остаётся; брошенной она
        станет, если поверх неё начнут новую (это ловит rtStart) */
     if (String(p.id).charAt(0) === 's' && !Net.S.on) {
       var d = savedSolo();
       if (d && d.game && 's' + d.game.rid === String(p.id)) return false;
     }
-    /* стол умер у хозяина (брокер трижды сказал «такого нет») — гость
-       не бросал партию: заявку снимаем без поражения */
-    if (Net.S.on && !Net.S.host && Net.hostGone && Net.hostGone()) { rtPendSave(null); rtDone = String(p.id); return false; }
     rtForfeit(p, true);
     return true;
   }
+  /* ---------- хозяин закрыл стол, а гость ждёт (01.12.2026) ----------
+
+     Ник проверял: хозяин вышел, гость сидит в окне «Связь прервалась» —
+     засчитается ли поражение? Засчитывалось. Признак «стол умер у
+     хозяина» (`Net.hostGone`: брокер трижды подряд ответил «такого стола
+     нет») был, но проверялся вместе с `Net.S.on`, а тот гаснет после
+     каждой неудачной попытки возврата и загорается только на следующей.
+     Почти всё время окно висит в паузе между попытками — именно тогда
+     человек и жмёт «Выйти», и уход считался брошенной партией.
+
+     Теперь: `rtGone(p)` — стол этой заявки умер у хозяина (видно сейчас
+     или помечено раньше), на `Net.S.on` не смотрим. `rtHostGone(code)` —
+     пометка в самой заявке: зовёт окно, как только стало ясно, что стола
+     нет; снимает, если вернулись за стол. С пометкой закрытая вкладка и
+     новая партия поверх не превращают заявку в поражение.
+
+     Пометить заявку может только обрыв, на который брокер трижды подряд
+     ответил «нет такого» — пропал интернет у самого гостя (брокер молчит)
+     счётчик сбрасывает, и уход остаётся поражением. */
+  function rtGone(p) {
+    if (!p) return false;
+    if (p.gone) return true;
+    return !!(window.Net && Net.hostGone && Net.hostGone());
+  }
+  function rtHostGone(code, on) {
+    var p = rtPend();
+    if (!p || !code || String(p.id).indexOf(code + '-') !== 0) return;
+    if (!!p.gone === !!on) return;
+    if (on) p.gone = 1; else delete p.gone;
+    rtPendSave(p);
+  }
+
 
   /* Итоги роббера (событие 'rubber'): записать рейтинг и снять заявку.
      У хозяина — за всех, результат уезжает гостям в состоянии стола. */
@@ -12883,6 +12937,7 @@ var Boot = (function () {
   function rtBoot() {
     var p = rtPend();
     if (!p) return;
+    if (p.gone) { rtPendSave(null); return; }   // стол умер у хозяина, пока мы ждали — бросать было нечего
     var id = String(p.id);
     if (id.charAt(0) === 's') {
       var d = savedSolo();
@@ -14764,7 +14819,7 @@ var Boot = (function () {
     showProfile: showProfile, scrProfile: scrProfile, myName: myName, toggleSnd: toggleSnd,
     hallCard: hallCard, hallProfile: hallProfile,
     RCFG: RCFG, rating: rtLoad, ratingSave: rtSave, ratingStars: rtStars, rtPend: rtPend,
-    rtStart: rtStart, rtFinish: rtFinish, rtNet: rtNet, rtQuit: rtQuit, rtTableGone: rtTableGone,
+    rtStart: rtStart, rtFinish: rtFinish, rtNet: rtNet, rtQuit: rtQuit, rtHostGone: rtHostGone, rtTableGone: rtTableGone,
     rtBlock: rtBlock, rtLine: rtLine, rtSeatStars: rtSeatStars, rtAskLeave: rtAskLeave, rtBoot: rtBoot,
     CFG: CFG, dlgSettings: dlgSettings, unlockFace: unlockFace, facesLine: facesLine,
     ach: ach, achHas: achHas, achTake: achTake, ACH: ACH,
